@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -14,8 +16,11 @@ import (
 )
 
 const (
-	defaultPrefetchCount = 10
-	defaultRetryInterval = 2 * time.Second
+	defaultPrefetchCount   = 10
+	defaultRetryInterval   = 2 * time.Second
+	defaultPublishPoolSize = 10
+	defaultHandleTimeout   = 30 * time.Second
+	publishPoolSizeEnv     = "MESSAGE_PUBLISH_POOL_SIZE"
 )
 
 var (
@@ -69,11 +74,55 @@ type BindingConsumer interface {
 	RoutingKey() string
 }
 
+// PermanentError 标记不可重试的错误：报文本身有问题，重投多少次结果都一样。
+type PermanentError struct {
+	Err error
+}
+
+func (e *PermanentError) Error() string { return "permanent: " + e.Err.Error() }
+
+func (e *PermanentError) Unwrap() error { return e.Err }
+
+// Permanent 将 err 标记为不可重试，消费端收到后直接转入死信队列。
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &PermanentError{Err: err}
+}
+
+func isPermanent(err error) bool {
+	var target *PermanentError
+	return errors.As(err, &target)
+}
+
+// RetryPolicy 失败重试的退避阶梯。
+// 每次失败按阶梯把消息投递到带 TTL 的重试队列，到期后经死信交换机回到原队列；
+// 超过阶梯长度或命中永久错误时进入 <queue>.dlq。
+type RetryPolicy struct {
+	Backoffs []time.Duration
+}
+
+// RetryableConsumer 实现该接口的消费者启用 TTL + DLX 重试。
+// 未实现的消费者保持原行为（Nack + requeue）。
+type RetryableConsumer interface {
+	Consumer
+	RetryPolicy() RetryPolicy
+}
+
+const (
+	retryCountHeader = "x-retry-count"
+	dlqSuffix        = ".dlq"
+)
+
 // ClientOptions 消费客户端配置。
 type ClientOptions struct {
 	URL           string
 	PrefetchCount int
 	RetryInterval time.Duration
+	// HandleTimeout 单条消息的处理超时，超时后按失败处理（可重试消费者会进入重试队列）。
+	// <= 0 时使用默认值 30s。
+	HandleTimeout time.Duration
 }
 
 // RegisterConsumer 注册全局消费者，适合在业务包 init() 中调用。
@@ -360,26 +409,49 @@ func (p *producerPool) Close() error {
 }
 
 // Producer 是可复用的 RabbitMQ 发送端。
+// 单连接 + confirm channel 池：channel 独占借还，多个 goroutine 的发送与 confirm
+// 等待不再互相串行；连接与池的替换由 mu 保护，发送路径不持锁。
 type Producer struct {
-	url         string
-	conn        *amqp091.Connection
-	channel     *amqp091.Channel
-	confirmChan <-chan amqp091.Confirmation
-	notifyClose <-chan *amqp091.Error
+	url  string
+	size int
+
 	mu          sync.Mutex
-	ctx         context.Context
-	cancel      context.CancelFunc
+	conn        *amqp091.Connection
+	notifyClose <-chan *amqp091.Error
+	pool        chan *pubChannel
+
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-// NewProducer 创建一个可复用 producer。
+// pubChannel 独占使用的 confirm channel。
+// declared 记录该 channel 已声明过的队列，借出期间不会被并发访问。
+type pubChannel struct {
+	conn     *amqp091.Connection
+	ch       *amqp091.Channel
+	confirms <-chan amqp091.Confirmation
+	declared map[string]struct{}
+}
+
+// NewProducer 创建一个可复用 producer，池大小可由 MESSAGE_PUBLISH_POOL_SIZE 配置。
 func NewProducer(url string) (*Producer, error) {
+	return NewProducerWithPoolSize(url, publishPoolSizeFromEnv())
+}
+
+// NewProducerWithPoolSize 指定 confirm channel 池大小，即最大并行发送数。
+func NewProducerWithPoolSize(url string, size int) (*Producer, error) {
 	if url == "" {
 		return nil, ErrEmptyRabbitURL
+	}
+	if size <= 0 {
+		size = defaultPublishPoolSize
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Producer{
 		url:    url,
+		size:   size,
+		pool:   make(chan *pubChannel, size),
 		ctx:    ctx,
 		cancel: cancel,
 	}
@@ -387,8 +459,104 @@ func NewProducer(url string) (*Producer, error) {
 		cancel()
 		return nil, err
 	}
+	if err := p.fillPool(); err != nil {
+		_ = p.Close()
+		return nil, err
+	}
 	go p.reconnectLoop()
 	return p, nil
+}
+
+// fillPool 初始化池，保证 acquire 不会因池为空而永久阻塞。
+func (p *Producer) fillPool() error {
+	conn := p.currentConn()
+	if conn == nil {
+		return ErrProducerNotReady
+	}
+	for i := 0; i < p.size; i++ {
+		pc, err := p.newChannel(conn)
+		if err != nil {
+			return err
+		}
+		p.pool <- pc
+	}
+	return nil
+}
+
+// acquire 借出一个可用 channel；连接已重建或 channel 已关闭时就地替换。
+func (p *Producer) acquire(ctx context.Context) (*pubChannel, error) {
+	select {
+	case <-p.ctx.Done():
+		return nil, ErrProducerNotReady
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case pc := <-p.pool:
+		conn := p.currentConn()
+		if conn != nil && pc.conn == conn && !pc.ch.IsClosed() {
+			return pc, nil
+		}
+		if conn == nil {
+			p.release(pc)
+			return nil, ErrProducerNotReady
+		}
+		_ = pc.ch.Close()
+		fresh, err := p.newChannel(conn)
+		if err != nil {
+			p.release(pc)
+			return nil, err
+		}
+		return fresh, nil
+	}
+}
+
+func (p *Producer) release(pc *pubChannel) {
+	select {
+	case p.pool <- pc:
+	default:
+		_ = pc.ch.Close()
+	}
+}
+
+func (p *Producer) newChannel(conn *amqp091.Connection) (*pubChannel, error) {
+	ch, err := conn.Channel()
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		return nil, err
+	}
+	pc := &pubChannel{
+		conn:     conn,
+		ch:       ch,
+		confirms: ch.NotifyPublish(make(chan amqp091.Confirmation, 1)),
+		declared: make(map[string]struct{}),
+	}
+	go func() {
+		reason, ok := <-ch.NotifyClose(make(chan *amqp091.Error, 1))
+		if ok && reason != nil {
+			logger.CtxErrorf(context.Background(), "message producer channel closed: %v", reason)
+		}
+	}()
+	return pc, nil
+}
+
+func (p *Producer) currentConn() *amqp091.Connection {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conn
+}
+
+func publishPoolSizeFromEnv() int {
+	raw := os.Getenv(publishPoolSizeEnv)
+	if raw == "" {
+		return defaultPublishPoolSize
+	}
+	size, err := strconv.Atoi(raw)
+	if err != nil || size <= 0 {
+		return defaultPublishPoolSize
+	}
+	return size
 }
 
 // Publish 发送消息并等待 broker confirm。
@@ -403,43 +571,7 @@ func (p *Producer) Publish(ctx context.Context, opts SendOptions, msg *Message) 
 		ctx = context.Background()
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.channel == nil || p.channel.IsClosed() || p.confirmChan == nil {
-		return ErrProducerNotReady
-	}
-
-	pub := amqp091.Publishing{
-		DeliveryMode: amqp091.Persistent,
-		ContentType:  firstNonEmpty(msg.ContentType, opts.ContentType, "application/octet-stream"),
-		MessageId:    msg.MessageID,
-		Body:         msg.Body,
-		Headers:      toAMQPHeaders(msg.Headers),
-	}
-	if msg.TraceID != "" {
-		if pub.Headers == nil {
-			pub.Headers = amqp091.Table{}
-		}
-		pub.Headers["trace-id"] = msg.TraceID
-	}
-
-	if err := p.channel.PublishWithContext(ctx, opts.Exchange, opts.RoutingKey, opts.Mandatory, false, pub); err != nil {
-		return err
-	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case conf, ok := <-p.confirmChan:
-		if !ok {
-			return errors.New("rabbitmq confirm channel closed")
-		}
-		if !conf.Ack {
-			return fmt.Errorf("rabbitmq publish nack deliveryTag=%d", conf.DeliveryTag)
-		}
-	}
-	return nil
+	return p.publish(ctx, opts.Exchange, opts.RoutingKey, opts.Mandatory, opts.ContentType, "", msg)
 }
 
 // SendToQueue 直接向队列发消息。
@@ -454,19 +586,32 @@ func (p *Producer) SendToQueue(ctx context.Context, queue string, msg *Message) 
 		ctx = context.Background()
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.publish(ctx, "", queue, false, "", queue, msg)
+}
 
-	if p.channel == nil || p.channel.IsClosed() || p.confirmChan == nil {
-		return ErrProducerNotReady
-	}
-	if _, err := p.channel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+// publish 借用 channel 完成一次带 confirm 的投递。
+// declareQueue 非空时按需声明队列，每个 channel 对每个队列只声明一次。
+// channel 借出期间独占使用，因此 confirm 不会串到其他消息上。
+func (p *Producer) publish(ctx context.Context, exchange, routingKey string, mandatory bool, contentType, declareQueue string, msg *Message) error {
+	pc, err := p.acquire(ctx)
+	if err != nil {
 		return err
+	}
+	defer p.release(pc)
+
+	if declareQueue != "" {
+		if _, ok := pc.declared[declareQueue]; !ok {
+			if _, err := pc.ch.QueueDeclare(declareQueue, true, false, false, false, nil); err != nil {
+				_ = pc.ch.Close()
+				return err
+			}
+			pc.declared[declareQueue] = struct{}{}
+		}
 	}
 
 	pub := amqp091.Publishing{
 		DeliveryMode: amqp091.Persistent,
-		ContentType:  firstNonEmpty(msg.ContentType, "application/octet-stream"),
+		ContentType:  firstNonEmpty(msg.ContentType, contentType, "application/octet-stream"),
 		MessageId:    msg.MessageID,
 		Body:         msg.Body,
 		Headers:      toAMQPHeaders(msg.Headers),
@@ -478,14 +623,17 @@ func (p *Producer) SendToQueue(ctx context.Context, queue string, msg *Message) 
 		pub.Headers["trace-id"] = msg.TraceID
 	}
 
-	if err := p.channel.PublishWithContext(ctx, "", queue, false, false, pub); err != nil {
+	if err := pc.ch.PublishWithContext(ctx, exchange, routingKey, mandatory, false, pub); err != nil {
+		_ = pc.ch.Close()
 		return err
 	}
 
 	select {
 	case <-ctx.Done():
+		// 放弃等待确认后 channel 上会残留 confirm，关闭它避免下一条消息误读
+		_ = pc.ch.Close()
 		return ctx.Err()
-	case conf, ok := <-p.confirmChan:
+	case conf, ok := <-pc.confirms:
 		if !ok {
 			return errors.New("rabbitmq confirm channel closed")
 		}
@@ -499,48 +647,47 @@ func (p *Producer) SendToQueue(ctx context.Context, queue string, msg *Message) 
 // Close 关闭 producer。
 func (p *Producer) Close() error {
 	p.cancel()
-	p.mu.Lock()
-	defer p.mu.Unlock()
 
-	if p.channel != nil {
-		_ = p.channel.Close()
+	p.mu.Lock()
+	conn := p.conn
+	p.conn = nil
+	p.mu.Unlock()
+
+drain:
+	for {
+		select {
+		case pc := <-p.pool:
+			_ = pc.ch.Close()
+		default:
+			break drain
+		}
 	}
-	if p.conn != nil {
-		_ = p.conn.Close()
+
+	if conn != nil {
+		_ = conn.Close()
 	}
 	return nil
 }
 
 func (p *Producer) connect() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	conn, err := amqp091.Dial(p.url)
 	if err != nil {
 		return err
 	}
-	ch, err := conn.Channel()
-	if err != nil {
+
+	select {
+	case <-p.ctx.Done():
 		_ = conn.Close()
-		return err
-	}
-	if err := ch.Confirm(false); err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return err
+		return ErrProducerNotReady
+	default:
 	}
 
+	p.mu.Lock()
 	oldConn := p.conn
-	oldChannel := p.channel
-
 	p.conn = conn
-	p.channel = ch
-	p.confirmChan = ch.NotifyPublish(make(chan amqp091.Confirmation, 1))
 	p.notifyClose = conn.NotifyClose(make(chan *amqp091.Error, 1))
+	p.mu.Unlock()
 
-	if oldChannel != nil && !oldChannel.IsClosed() {
-		_ = oldChannel.Close()
-	}
 	if oldConn != nil && !oldConn.IsClosed() {
 		_ = oldConn.Close()
 	}
@@ -661,11 +808,15 @@ func (c *Client) consumeLoop(consumer Consumer) {
 					Headers:     fromAMQPHeaders(delivery.Headers),
 				}
 				logger.CtxInfof(context.Background(), "[%s]-Message received Queue:[%s],MessageID:[%s],Body:[%s]", msg.TraceID, queue, msg.MessageID, string(msg.Body))
-				if handleErr := consumer.HandleMessage(c.ctx, msg); handleErr != nil {
-					logger.CtxErrorf(context.Background(), "[%s]-Message handle failed Queue:[%s] MessageID:[%s] err: %v", msg.TraceID, queue, msg.MessageID, handleErr)
-					if nackErr := delivery.Nack(false, true); nackErr != nil {
-						logger.CtxErrorf(context.Background(), "[%s]-Message nack failed Queue:[%s] err: %v", msg.TraceID, queue, nackErr)
+				handleCtx, cancelHandle := context.WithTimeout(c.ctx, c.options.HandleTimeout)
+				handleErr := consumer.HandleMessage(handleCtx, msg)
+				cancelHandle()
+				if handleErr != nil {
+					if errors.Is(handleErr, context.DeadlineExceeded) {
+						logger.CtxErrorf(context.Background(), "[%s]-Message handle timeout Queue:[%s] MessageID:[%s] timeout:[%s]", msg.TraceID, queue, msg.MessageID, c.options.HandleTimeout)
 					}
+					logger.CtxErrorf(context.Background(), "[%s]-Message handle failed Queue:[%s] MessageID:[%s] err: %v", msg.TraceID, queue, msg.MessageID, handleErr)
+					c.handleFailure(delivery, msg, handleErr, consumer)
 					continue
 				}
 				if ackErr := delivery.Ack(false); ackErr != nil {
@@ -683,6 +834,130 @@ func (c *Client) consumeLoop(consumer Consumer) {
 	}
 }
 
+// handleFailure 处理消费失败：永久错误直接进死信，暂时性错误按退避阶梯进入 TTL 重试队列，
+// 超过阶梯上限后进死信；重投递失败时退回 requeue，避免消息丢失。
+func (c *Client) handleFailure(delivery amqp091.Delivery, msg *Message, handleErr error, consumer Consumer) {
+	queue := consumer.Queue()
+	retryable, ok := consumer.(RetryableConsumer)
+	if !ok {
+		if nackErr := delivery.Nack(false, true); nackErr != nil {
+			logger.CtxErrorf(context.Background(), "[%s]-Message nack failed Queue:[%s] err: %v", msg.TraceID, queue, nackErr)
+		}
+		return
+	}
+
+	attempt := retryAttempt(msg.Headers) + 1
+	backoffs := retryable.RetryPolicy().Backoffs
+	target := queue + dlqSuffix
+	if !isPermanent(handleErr) && attempt <= len(backoffs) {
+		target = retryQueueName(queue, backoffs[attempt-1])
+	}
+
+	if err := c.republish(c.ctx, target, msg, attempt, handleErr); err != nil {
+		logger.CtxErrorf(context.Background(), "[%s]-Message republish failed Queue:[%s] MessageID:[%s] target:[%s] err: %v", msg.TraceID, queue, msg.MessageID, target, err)
+		if nackErr := delivery.Nack(false, true); nackErr != nil {
+			logger.CtxErrorf(context.Background(), "[%s]-Message nack failed Queue:[%s] err: %v", msg.TraceID, queue, nackErr)
+		}
+		return
+	}
+
+	logger.CtxErrorf(context.Background(), "[%s]-Message moved Queue:[%s] MessageID:[%s] attempt:[%d] target:[%s] err: %v", msg.TraceID, queue, msg.MessageID, attempt, target, handleErr)
+	if ackErr := delivery.Ack(false); ackErr != nil {
+		logger.CtxErrorf(context.Background(), "[%s]-Message ack failed Queue:[%s] err: %v", msg.TraceID, queue, ackErr)
+	}
+}
+
+// republish 把消息复制到目标队列（默认交换机直投），并带上重试次数与最后一次失败原因。
+func (c *Client) republish(ctx context.Context, queue string, msg *Message, attempt int, cause error) error {
+	headers := make(map[string]any, len(msg.Headers)+2)
+	maps.Copy(headers, msg.Headers)
+	headers[retryCountHeader] = int64(attempt)
+	headers["x-last-error"] = truncateText(cause.Error(), 512)
+
+	return Send(ctx, SendOptions{
+		URL:        c.options.URL,
+		Exchange:   "",
+		RoutingKey: queue,
+	}, &Message{
+		TraceID:     msg.TraceID,
+		MessageID:   msg.MessageID,
+		ContentType: msg.ContentType,
+		Body:        msg.Body,
+		Headers:     headers,
+	})
+}
+
+// declareRetryQueues 声明死信队列与各级 TTL 重试队列。
+// 重试队列到期后经默认交换机回到原队列，因此 routing key 显式指定为原队列名。
+func declareRetryQueues(ch *amqp091.Channel, queue string, policy RetryPolicy) error {
+	if _, err := ch.QueueDeclare(queue+dlqSuffix, true, false, false, false, nil); err != nil {
+		return err
+	}
+	for _, backoff := range policy.Backoffs {
+		if backoff <= 0 {
+			continue
+		}
+		args := amqp091.Table{
+			"x-message-ttl":             backoff.Milliseconds(),
+			"x-dead-letter-exchange":    "",
+			"x-dead-letter-routing-key": queue,
+		}
+		if _, err := ch.QueueDeclare(retryQueueName(queue, backoff), true, false, false, false, args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func retryQueueName(queue string, backoff time.Duration) string {
+	return fmt.Sprintf("%s.retry.%s", queue, backoff)
+}
+
+func retryAttempt(headers map[string]any) int {
+	if len(headers) == 0 {
+		return 0
+	}
+	switch v := headers[retryCountHeader].(type) {
+	case int:
+		return v
+	case int8:
+		return int(v)
+	case int16:
+		return int(v)
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case uint8:
+		return int(v)
+	case uint16:
+		return int(v)
+	case uint32:
+		return int(v)
+	case uint64:
+		return int(v)
+	case float32:
+		return int(v)
+	case float64:
+		return int(v)
+	case string:
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	return 0
+}
+
+func truncateText(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit])
+}
+
 func (c *Client) prepareQueue(ch *amqp091.Channel, consumer Consumer) error {
 	queue := consumer.Queue()
 	if queue == "" {
@@ -693,6 +968,12 @@ func (c *Client) prepareQueue(ch *amqp091.Channel, consumer Consumer) error {
 	}
 	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
 		return err
+	}
+
+	if retryable, ok := consumer.(RetryableConsumer); ok {
+		if err := declareRetryQueues(ch, queue, retryable.RetryPolicy()); err != nil {
+			return err
+		}
 	}
 
 	binding, ok := consumer.(BindingConsumer)
@@ -723,6 +1004,9 @@ func normalizeClientOptions(opts ClientOptions) ClientOptions {
 	}
 	if opts.RetryInterval <= 0 {
 		opts.RetryInterval = defaultRetryInterval
+	}
+	if opts.HandleTimeout <= 0 {
+		opts.HandleTimeout = defaultHandleTimeout
 	}
 	return opts
 }

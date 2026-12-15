@@ -7,12 +7,14 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/transmeta"
 	"github.com/cloudwego/kitex/server"
 	etcd "github.com/kitex-contrib/registry-etcd"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // ServerOption 启动器选项
@@ -90,6 +92,21 @@ func etcdEndpoints() []string {
 		}
 	}
 	return endpoints
+}
+
+// NewEtcdClient 使用与服务注册/发现一致的环境变量（ETCD_ENDPOINTS、鉴权、TLS）
+// 创建原生 etcd 客户端，供选主、分布式锁、配置存储等场景复用。
+func NewEtcdClient() (*clientv3.Client, error) {
+	cfg := &etcd.Config{
+		EtcdConfig: &clientv3.Config{
+			Endpoints:   etcdEndpoints(),
+			DialTimeout: 5 * time.Second,
+		},
+	}
+	for _, opt := range etcdOpts() {
+		opt(cfg)
+	}
+	return clientv3.New(*cfg.EtcdConfig)
 }
 
 // etcdOpts 汇总 etcd 客户端选项（鉴权 + TLS），server 注册与 client 解析共用。
