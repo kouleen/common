@@ -1,9 +1,6 @@
 package bootstrap
 
 import (
-	"log"
-	"os"
-	"strings"
 	"sync"
 
 	"github.com/cloudwego/kitex/client"
@@ -61,19 +58,7 @@ func NewClient[T any](destService string, newClient func(string, ...client.Optio
 	for _, o := range opts {
 		o(c)
 	}
-	if os.Getenv("ETCD_ENDPOINTS") == "" {
-		if err := os.Setenv("ETCD_ENDPOINTS", "etcd:2379"); err != nil {
-			log.Fatal(err)
-		}
-	}
-	var endpoints []string
-	for _, s := range strings.Split(os.Getenv("ETCD_ENDPOINTS"), ",") {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			endpoints = append(endpoints, s)
-		}
-	}
-	r, err := etcd.NewEtcdResolver(endpoints)
+	r, err := etcd.NewEtcdResolver(etcdEndpoints(), etcdOpts()...)
 	if err != nil {
 		var zero T
 		return zero, err
